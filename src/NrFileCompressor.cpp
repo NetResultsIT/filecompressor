@@ -11,31 +11,25 @@
 #include <QFileInfo>
 #include <QDateTime>
 #include <QDir>
+#include <QStringList>
 
-#include <iostream>
+#include <cstring>
+#include <memory>
 
-#if (_MSC_VER == 1900) //vs 2015
-    #include <memory>
-#endif
-
-#ifdef Q_OS_LINUX
- #include <memory>
-#endif
-
-
-#if defined(__GNUC__)
-  // Ensure we get the 64-bit variants of the CRT's file I/O calls
-  #ifndef _FILE_OFFSET_BITS
-    #define _FILE_OFFSET_BITS 64
-  #endif
-  #ifndef _LARGEFILE64_SOURCE
-    #define _LARGEFILE64_SOURCE 1
-  #endif
+#ifdef NRFILECOMPRESSOR_DEBUG
+  // Off by default: the library does not print. Define NRFILECOMPRESSOR_DEBUG to see why a call failed.
+  #include <QDebug>
+  #define NRFC_DBG(msg) qDebug() << "NrFileCompressor:" << msg
+#else
+  #define NRFC_DBG(msg) do { } while (false)
 #endif
 
 
 #define GZIP_EXT ".gz"
 #define ZIP_EXT ".zip"
+
+// general purpose bit 11 of a zip entry: the name is UTF-8
+#define ZIP_FLAG_UTF8 (1 << 11)
 
 
 BEGIN_NRFILECOMPRESSOR_NAMESPACE
@@ -52,8 +46,8 @@ NrFileCompressor::NrFileCompressor()
  * \param i_fileName the filename (without path) of the file to be compressed
  * \param i_srcpath the path where the file to be compressed is located
  * \param i_algo the type of compression to be used, either GZIP or ZIP
- * \param i_level the compression level (0=none(faster) .. 9=max (slower))
- * \return 0 if successful, a negative error code otherwise
+ * \param i_level the compression level: -1 (the default level, 6), or 0 (store, fastest) .. 10 (smallest, slowest)
+ * \return 0 if successful, a negative CompressErrorType otherwise
  */
 int NrFileCompressor::fileCompress(QString const& i_fileName, const QString &i_srcpath, NrFileCompressor::compressedFileFormatEnum i_algo, int i_lev)
 {
@@ -66,8 +60,8 @@ int NrFileCompressor::fileCompress(QString const& i_fileName, const QString &i_s
  * \param i_srcpath the path where the file to be compressed is located
  * \param i_dstpath the path where the compressed file should be created (it must exists and be writable)
  * \param i_algo the type of compression to be used, either GZIP or ZIP
- * \param i_level the compression level (0=none(faster) .. 9=max (slower))
- * \return 0 if successful, a negative error code otherwise
+ * \param i_level the compression level: -1 (the default level, 6), or 0 (store, fastest) .. 10 (smallest, slowest)
+ * \return 0 if successful, a negative CompressErrorType otherwise
  */
 int NrFileCompressor::fileCompress(QString const& i_fileName, const QString &i_srcpath, const QString &i_dstpath, NrFileCompressor::compressedFileFormatEnum i_algo, int i_lev)
 {
@@ -119,6 +113,65 @@ NrFileCompressor::getCompressedFilename(const QString &i_fileName, NrFileCompres
     }
 }
 
+namespace {
+
+// Levels accepted by miniz: 0 (store) .. 10 (uber), and -1 for its default.
+bool isValidLevel(int level)
+{
+    return level >= -1 && level <= MZ_UBER_COMPRESSION;
+}
+
+int effectiveLevel(int level)
+{
+    return level < 0 ? static_cast<int>(MZ_DEFAULT_LEVEL) : level;
+}
+
+// What the callbacks of miniz do on a QFile, and which side failed (to tell a source from a destination error).
+struct FileIoContext
+{
+    QFile *pFile;
+    bool failed;
+};
+
+size_t readCallback(void *pOpaque, mz_uint64 fileOfs, void *pBuf, size_t n)
+{
+    FileIoContext *pCtx = static_cast<FileIoContext *>(pOpaque);
+    if (pCtx->pFile->pos() != static_cast<qint64>(fileOfs) && !pCtx->pFile->seek(static_cast<qint64>(fileOfs))) {
+        pCtx->failed = true;
+        return 0;
+    }
+    const qint64 got = pCtx->pFile->read(static_cast<char *>(pBuf), static_cast<qint64>(n));
+    if (got < 0 || static_cast<size_t>(got) != n) {
+        pCtx->failed = true;
+        return got < 0 ? 0 : static_cast<size_t>(got);
+    }
+    return n;
+}
+
+size_t writeCallback(void *pOpaque, mz_uint64 fileOfs, const void *pBuf, size_t n)
+{
+    FileIoContext *pCtx = static_cast<FileIoContext *>(pOpaque);
+    if (pCtx->pFile->pos() != static_cast<qint64>(fileOfs) && !pCtx->pFile->seek(static_cast<qint64>(fileOfs))) {
+        pCtx->failed = true;
+        return 0;
+    }
+    const qint64 written = pCtx->pFile->write(static_cast<const char *>(pBuf), static_cast<qint64>(n));
+    if (written < 0 || static_cast<size_t>(written) != n) {
+        pCtx->failed = true;
+        return written < 0 ? 0 : static_cast<size_t>(written);
+    }
+    return n;
+}
+
+// Removes a partial output file that this call created.
+void discardOutput(QFile *pFile)
+{
+    pFile->close();
+    QFile::remove(pFile->fileName());
+}
+
+} // namespace
+
 /*******************
  *     ZIP PART    *
  * *****************/
@@ -128,100 +181,142 @@ NrFileCompressor::getCompressedFilename(const QString &i_fileName, NrFileCompres
  * \param i_filename the filename (without path) of the file to be compressed
  * \param i_srcpath the path where the file to be compressed is located
  * \param i_dstpath the path where the compressed file should be created (it must exists and be writable)
- * \param level the level of compression to be used while compressing the ZIP file (0=storing, 6=default, 9=maximum)
- * \return a integer return code, 0 meaning the process was successfull
+ * \param level the level of compression to be used while compressing the ZIP file (-1=default (6), 0=storing, 10=maximum)
+ * \return a integer return code, 0 meaning the process was successfull, a negative CompressErrorType otherwise
  * \warning the filename \em cannot contain characters '\', '/' or ':' if it does they will be replaced by "_"
+ * \note The archive "<filename>.zip" holds one entry, named like the source file (after the replacement above), in UTF-8
+ *       with the UTF-8 flag of the zip format. A failure removes the archive (an existing one with the same name is
+ *       replaced already when the compression starts).
  */
 int NrFileCompressor::compressZipFile(const QString &i_filename, const QString &i_srcpath, const QString &i_dstpath, int level)
 {
-    std::cout << "Compressing (ZIP) file " << i_filename.toStdString() << std::endl;
     const char *s_pComment = "Zipped with NrFileCompressor! Invalid chars replaced with _";
 
-    QString compressedfilename = getCompressedFilename(i_filename, NrFileCompressor::ZIP_ARCHIVE);
+    if (!isValidLevel(level)) {
+        NRFC_DBG("invalid compression level" << level);
+        return NrFileCompressor::E_INVALID_ARGUMENT;
+    }
 
-    QString destfilename = calculateFilenameWithPath(i_dstpath, compressedfilename);
-    QString srcfilename = calculateFilenameWithPath(i_srcpath, i_filename);
+    const QString entryName = calculateNameCompliantWithZipAlgoMiniZ(i_filename);
+    const QString compressedfilename = getCompressedFilename(i_filename, NrFileCompressor::ZIP_ARCHIVE);
 
-    if (!QFile::exists(srcfilename)) {
-        std::cerr << "Cannot find file to compress: " << srcfilename.toStdString() << std::endl;
+    const QString destfilename = calculateFilenameWithPath(i_dstpath, compressedfilename);
+    const QString srcfilename = calculateFilenameWithPath(i_srcpath, i_filename);
+
+    if (!QFileInfo(srcfilename).isFile()) {
+        NRFC_DBG("cannot find file to compress:" << srcfilename);
         return NrFileCompressor::E_FILE_NOT_OPEN;
     }
 
-    mz_zip_archive zip_archive;
+    QFile fin(srcfilename);
+    if (!fin.open(QIODevice::ReadOnly)) {
+        NRFC_DBG("cannot open the file to compress:" << srcfilename << fin.errorString());
+        return NrFileCompressor::E_FILE_NOT_OPEN;
+    }
 
+    QFile fout(destfilename);
+    if (!fout.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        NRFC_DBG("cannot create the archive:" << destfilename << fout.errorString());
+        return NrFileCompressor::E_FILE_NOT_WRITEABLE;
+    }
+
+    FileIoContext readCtx = { &fin, false };
+    FileIoContext writeCtx = { &fout, false };
+
+    mz_zip_archive zip_archive;
     //reset the zip archive
     memset(&zip_archive, 0, sizeof(zip_archive));
+    zip_archive.m_pWrite = writeCallback;
+    zip_archive.m_pIO_opaque = &writeCtx;
 
-    //init for writing
-    bool res = mz_zip_writer_init_file(&zip_archive, destfilename.toLatin1().constData(), 0);
+    //the entry (UTF-8 name, the time of the source file)
+    const QByteArray entryNameUtf8 = entryName.toUtf8();
+    const MZ_TIME_T mtime = static_cast<MZ_TIME_T>(QFileInfo(srcfilename).lastModified().toSecsSinceEpoch());
 
-    if (!res)
-    {
-        std::cerr << "" << mz_zip_get_error_string(mz_zip_get_last_error(&zip_archive)) << std::endl;
-        return EXIT_FAILURE;
+    //init for writing, add "filename" file to the archive with a (possibly) modified name "entryName" (the one that it will
+    //be unzipped with) as the original might have some invalid characters in it: '/', '\' or ':'
+    bool res = mz_zip_writer_init(&zip_archive, 0);
+    if (res) {
+        res = mz_zip_writer_add_read_buf_callback(&zip_archive, entryNameUtf8.constData(), readCallback, &readCtx,
+                                                  static_cast<mz_uint64>(fin.size()), &mtime,
+                                                  s_pComment, static_cast<mz_uint16>(strlen(s_pComment)),
+                                                  static_cast<mz_uint>(effectiveLevel(level)), nullptr, 0, nullptr, 0);
+    }
+    if (res) {
+        res = mz_zip_writer_finalize_archive(&zip_archive);
+    }
+    if (!res) {
+        NRFC_DBG("zip error:" << mz_zip_get_error_string(mz_zip_get_last_error(&zip_archive)));
+    }
+    const bool ended = mz_zip_writer_end(&zip_archive);
+
+    fin.close();
+    if (res && ended) {
+        fout.flush();
+        const bool writeError = writeCtx.failed || fout.error() != QFileDevice::NoError;
+        fout.close();
+        if (!writeError && fout.error() == QFileDevice::NoError) {
+            return 0;
+        }
+        writeCtx.failed = true;
     }
 
-    // add "filename" file to the archive with a (possibly) modified name "destfilename" (the one that it will be unzipped with)
-    // as the original might have some invalid characters in it: '/', '\' or ':'
-    res = mz_zip_writer_add_file(&zip_archive, compressedfilename.toLatin1().constData(),
-                                  srcfilename.toLatin1().constData(),
-                                  s_pComment, (quint16)strlen(s_pComment), level);
-    if (!res)
-    {
-        std::cerr << "Error while adding a zip file (" << i_filename.toStdString() << ") to zip archive: "
-                  << mz_zip_get_error_string(mz_zip_get_last_error(&zip_archive)) << std::endl;
-        return EXIT_FAILURE;
+    discardOutput(&fout);
+    if (writeCtx.failed) {
+        return NrFileCompressor::E_FILE_NOT_WRITEABLE;
     }
-
-    res = mz_zip_writer_finalize_archive(&zip_archive);
-    if (!res)
-    {
-        std::cerr << "Error while finalizing zip archive: " << mz_zip_get_error_string(mz_zip_get_last_error(&zip_archive)) << std::endl;
-        return EXIT_FAILURE;
+    if (readCtx.failed) {
+        return NrFileCompressor::E_FILE_NOT_OPEN;
     }
-
-    res = mz_zip_writer_end(&zip_archive);
-    if (!res)
-    {
-        std::cerr << "Error while closing zip archive: " << mz_zip_get_error_string(mz_zip_get_last_error(&zip_archive)) << std::endl;
-        return EXIT_FAILURE;
-    }
-
-    return 0;
+    return NrFileCompressor::E_MINIZ_ERROR;
 }
 
 /*!
  * \brief NrFileCompressor::uncompressZipFile method to uncompress a zip archive file
  * \param filename the full path of the zip archive file to be uncompresses
- * \param destDir the destination directory where extracted files will be stored
- * \return 0 if successful, a negative error code otherwise
+ * \param destDir the destination directory where extracted files will be stored (it must exist)
+ * \return 0 if successful, a negative CompressErrorType otherwise
  * \note Currently the method skips directories and doesn't preserve files relative path.
  *       Furthermore, files in destDir are overwritten from extracted files having the same name.
+ *       Entry names are decoded as UTF-8 when the UTF-8 flag of the entry is set, else as Latin-1 (the zip
+ *       specification says CP437 for these). Entries with a ".." path component, with a ':' in the file name,
+ *       or with an empty name are skipped, so nothing is written outside destDir. Files extracted before an error
+ *       stay in destDir, the file being extracted when the error happens is removed.
  */
 int NrFileCompressor::uncompressZipFile(const QString &filename, const QString &destDir)
 {
-    std::cout << "Uncompressing (ZIP) file " << filename.toStdString() << std::endl;
+    QFile fin(filename);
+    if (!QFileInfo(filename).isFile() || !fin.open(QIODevice::ReadOnly)) {
+        NRFC_DBG("cannot open the archive:" << filename);
+        return NrFileCompressor::E_FILE_NOT_OPEN;
+    }
+
+    const QString destination = !destDir.isEmpty() ? destDir : QStringLiteral(".");
+    if (!QFileInfo(destination).isDir()) {
+        NRFC_DBG("the destination is not a folder:" << destination);
+        return NrFileCompressor::E_FILE_NOT_WRITEABLE;
+    }
+
+    FileIoContext readCtx = { &fin, false };
 
     mz_zip_archive zip_archive;
     memset(&zip_archive, 0, sizeof(zip_archive));
+    zip_archive.m_pRead = readCallback;
+    zip_archive.m_pIO_opaque = &readCtx;
 
     // init for read
-    bool res = mz_zip_reader_init_file(&zip_archive, filename.toLatin1().constData(), 0);
+    bool res = mz_zip_reader_init(&zip_archive, static_cast<mz_uint64>(fin.size()), 0);
     if (!res)
     {
-        std::cerr << "" << mz_zip_get_error_string(mz_zip_get_last_error(&zip_archive)) << std::endl;
-        return EXIT_FAILURE;
+        NRFC_DBG("zip error:" << mz_zip_get_error_string(mz_zip_get_last_error(&zip_archive)));
+        mz_zip_reader_end(&zip_archive);
+        return readCtx.failed ? NrFileCompressor::E_FILE_NOT_OPEN : NrFileCompressor::E_MINIZ_ERROR;
     }
 
-    uint count = mz_zip_reader_get_num_files(&zip_archive);
-    if (count == 0)
-    {
-        mz_zip_reader_end(&zip_archive);
-        return 0;
-    }
+    const mz_uint count = mz_zip_reader_get_num_files(&zip_archive);
 
     // extract the files
-    for (uint i = 0; i < count; ++i)
+    for (mz_uint i = 0; i < count; ++i)
     {
         mz_zip_archive_file_stat file_stat;
         if (!mz_zip_reader_file_stat(&zip_archive, i, &file_stat))
@@ -235,14 +330,50 @@ int NrFileCompressor::uncompressZipFile(const QString &filename, const QString &
             continue;
         }
 
-        QString destfn = QFileInfo(QString(file_stat.m_filename)).fileName();
-        QString destfilename = QString("%1/%2").arg(!destDir.isEmpty() ? destDir : ".", destfn);
-        
-        res = mz_zip_reader_extract_to_file(&zip_archive, i, destfilename.toLatin1().constData(), 0);
+        const QByteArray rawName(file_stat.m_filename);
+        QString entryName = (file_stat.m_bit_flag & ZIP_FLAG_UTF8)
+                                ? QString::fromUtf8(rawName) : QString::fromLatin1(rawName);
+        entryName.replace(QLatin1Char('\\'), QLatin1Char('/'));
+        const QStringList parts = entryName.split(QLatin1Char('/'));
+        const QString destfn = parts.last();
+        if (parts.contains(QStringLiteral("..")) || destfn.isEmpty() || destfn == QLatin1String(".")
+            || destfn.contains(QLatin1Char(':')) || destfn.contains(QChar(0)))
+        {
+            // not a name we extract
+            continue;
+        }
+
+        const QString destfilename = QDir::fromNativeSeparators(destination) + QLatin1Char('/') + destfn;
+
+        QFile fout(destfilename);
+        if (!fout.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        {
+            NRFC_DBG("cannot create" << destfilename << fout.errorString());
+            mz_zip_reader_end(&zip_archive);
+            return NrFileCompressor::E_FILE_NOT_WRITEABLE;
+        }
+
+        FileIoContext writeCtx = { &fout, false };
+        res = mz_zip_reader_extract_to_callback(&zip_archive, i, writeCallback, &writeCtx, 0);
+        if (res)
+        {
+            fout.flush();
+            fout.close();
+            if (fout.error() != QFileDevice::NoError)
+            {
+                writeCtx.failed = true;
+                res = false;
+            }
+        }
         if (!res)
         {
-            std::cerr << "Error while extracting file from zip archive: " << mz_zip_get_error_string(mz_zip_get_last_error(&zip_archive)) << std::endl;
-            return EXIT_FAILURE;
+            NRFC_DBG("error while extracting" << destfilename << mz_zip_get_error_string(mz_zip_get_last_error(&zip_archive)));
+            discardOutput(&fout);
+            mz_zip_reader_end(&zip_archive);
+            if (writeCtx.failed) {
+                return NrFileCompressor::E_FILE_NOT_WRITEABLE;
+            }
+            return readCtx.failed ? NrFileCompressor::E_FILE_NOT_OPEN : NrFileCompressor::E_MINIZ_ERROR;
         }
     }
 
@@ -290,56 +421,43 @@ int NrFileCompressor::writeGzipHeader(QFile *pFile, quint32 i_mtime)
         +---+---+---+---+---+---+---+---+---+---+=============================+---+---+---+---+---+---+---+---+
 
         The first 10 bytes header is fixed, the CRC32 is the checksum of uncompressed data
-        and the ISIZE is the size of uncompressed data in bytes.
+        and the ISIZE is the size of uncompressed data in bytes (modulo 2^32).
      */
-    const char id1      = 31;   //Fixed value identifying GZip
-    const char  id2     = 139;  //Fixed value identifying GZip
-    const char  cm      = 8;    //(Fixed value identifying GZip) is the standard deflate method
-    const char  flg     = 0;    //0 means no extra flags
-    quint8 mtime[4];
-    const char  xflg    = 0;    //0 means no extra flags
+    const quint8 id1    = 31;   //Fixed value identifying GZip
+    const quint8 id2    = 139;  //Fixed value identifying GZip
+    const quint8 cm     = 8;    //(Fixed value identifying GZip) is the standard deflate method
+    const quint8 flg    = 0;    //0 means no extra flags
+    const quint8 xflg   = 0;    //0 means no extra flags
 
 #ifdef WIN32
-    const char  os      = 0;    //0 is Dos/win, 3 is Unix-style (used for line endings)
+    const quint8 os     = 0;    //0 is Dos/win, 3 is Unix-style (used for line endings)
 #else
-    const char  os      = 3;    //0 is Dos/win, 3 is Unix-style (used for line endings)
+    const quint8 os     = 3;    //0 is Dos/win, 3 is Unix-style (used for line endings)
 #endif
 
-    mtime[0] = getByte(i_mtime, 0);
-    mtime[1] = getByte(i_mtime, 1);
-    mtime[2] = getByte(i_mtime, 2);
-    mtime[3] = getByte(i_mtime, 3);
+    const quint8 header[10] = {
+        id1, id2, cm, flg,
+        getByte(i_mtime, 0), getByte(i_mtime, 1), getByte(i_mtime, 2), getByte(i_mtime, 3),
+        xflg, os
+    };
 
-
-    pFile->write(&id1, 1);
-    pFile->write(&id2, 1);
-    pFile->write(&cm, 1);
-    pFile->write(&flg, 1);
-    pFile->write((const char*) &mtime, 4);
-    pFile->write(&xflg, 1);
-    pFile->write(&os, 1);
-
+    if (pFile->write(reinterpret_cast<const char *>(header), sizeof(header)) != static_cast<qint64>(sizeof(header))) {
+        return NrFileCompressor::E_FILE_NOT_WRITEABLE;
+    }
     return 0;
 }
 
 
 int NrFileCompressor::writeGzipFooter(QFile *pFile, quint32 i_crc32, quint32 i_size)
 {
-    quint8 size[4];
-    size[0] = getByte(i_size, 0);
-    size[1] = getByte(i_size, 1);
-    size[2] = getByte(i_size, 2);
-    size[3] = getByte(i_size, 3);
+    const quint8 footer[8] = {
+        getByte(i_crc32, 0), getByte(i_crc32, 1), getByte(i_crc32, 2), getByte(i_crc32, 3),
+        getByte(i_size, 0), getByte(i_size, 1), getByte(i_size, 2), getByte(i_size, 3)
+    };
 
-    quint8 crc32[4];
-    crc32[0] = getByte(i_crc32, 0);
-    crc32[1] = getByte(i_crc32, 1);
-    crc32[2] = getByte(i_crc32, 2);
-    crc32[3] = getByte(i_crc32, 3);
-
-    pFile->write((const char*) &crc32, 4);
-    pFile->write((const char*) &size, 4);
-
+    if (pFile->write(reinterpret_cast<const char *>(footer), sizeof(footer)) != static_cast<qint64>(sizeof(footer))) {
+        return NrFileCompressor::E_FILE_NOT_WRITEABLE;
+    }
     return 0;
 }
 
@@ -349,22 +467,37 @@ int NrFileCompressor::writeGzipFooter(QFile *pFile, quint32 i_crc32, quint32 i_s
  * \param i_filename the filename (without path) of the file to be compressed
  * \param i_srcpath the path where the file to be compressed is located
  * \param i_dstpath the path where the compressed file should be created (it must exists and be writable)
- * \param level the level of compression to be used while compressing the GZIP file (0=storing, 6=default, 9=maximum)
- * \return a integer return code, 0 meaning the process was successfull
+ * \param level the level of compression to be used while compressing the GZIP file (-1=default (6), 0=storing, 10=maximum)
+ * \return a integer return code, 0 meaning the process was successfull, a negative CompressErrorType otherwise
+ * \note The archive is "<filename>.gz". A failure removes it (an existing one with the same name is replaced already
+ *       when the compression starts).
  */
 int NrFileCompressor::compressGzipFile(const QString &i_filename, const QString &i_srcpath, const QString &i_dstpath, int level)
 {
-    std::cout << "Compressing (GZIP) file " << i_filename.toStdString() << std::endl;
-    //int level = Z_BEST_COMPRESSION;
-    z_stream stream;
+    if (!isValidLevel(level)) {
+        NRFC_DBG("invalid compression level" << level);
+        return NrFileCompressor::E_INVALID_ARGUMENT;
+    }
 
     QString compressedfilename = getCompressedFilename(i_filename, NrFileCompressor::GZIP_ARCHIVE);
     QString destfilename = calculateFilenameWithPath(i_dstpath, compressedfilename);
     QString srcfilename = calculateFilenameWithPath(i_srcpath, i_filename);
 
-    if (!QFile::exists(srcfilename)) {
-        std::cerr << "Cannot find file to compress: " << srcfilename.toStdString() << std::endl;
+    if (!QFileInfo(srcfilename).isFile()) {
+        NRFC_DBG("cannot find file to compress:" << srcfilename);
         return NrFileCompressor::E_FILE_NOT_OPEN;
+    }
+
+    QFile fin(srcfilename);
+    if (!fin.open(QIODevice::ReadOnly)) {
+        NRFC_DBG("cannot open the file to compress:" << srcfilename << fin.errorString());
+        return NrFileCompressor::E_FILE_NOT_OPEN;
+    }
+
+    QFile fout(destfilename);
+    if (!fout.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        NRFC_DBG("cannot create the archive:" << destfilename << fout.errorString());
+        return NrFileCompressor::E_FILE_NOT_WRITEABLE;
     }
 
     const qint64 BUF_SIZE = (1024 * 1024);
@@ -387,109 +520,124 @@ int NrFileCompressor::compressGzipFile(const QString &i_filename, const QString 
     ///////////////////////////////////////////////////////////////////
 
     // Init the z_stream
+    mz_stream stream;
     memset(&stream, 0, sizeof(stream));
     stream.next_in = s_inbuf.get();
     stream.avail_in = 0;
     stream.next_out = s_outbuf.get();
-    stream.avail_out = BUF_SIZE;
+    stream.avail_out = static_cast<unsigned int>(BUF_SIZE);
 
-    QFile fin(srcfilename);
-    QFile fout(destfilename);
-
-    bool b = true;
-    b &= fin.open(QIODevice::ReadOnly);
-    b &= fout.open(QIODevice::WriteOnly);
-
-    if(!b) {
-        fin.close();
-        fout.close();
-        return NrFileCompressor::E_FILE_NOT_OPEN;
-    }
+    int result = 0;
 
     //write the GZip file header
-    QFileInfo finfo(fin);
-    writeGzipHeader(&fout, static_cast<quint32>(finfo.lastModified().toMSecsSinceEpoch()/1000));
+    result = writeGzipHeader(&fout, static_cast<quint32>(QFileInfo(srcfilename).lastModified().toSecsSinceEpoch()));
 
     // Compression.
     qint64 finSize = fin.size();
     qint64 infile_remaining = finSize;
+    quint32 crc = 0;
+    bool streamOpen = false;
 
-    //if (deflateInit(&stream, level) != Z_OK)
-    if (deflateInit2(&stream, level, MZ_DEFLATED, -MZ_DEFAULT_WINDOW_BITS, 9, MZ_DEFAULT_STRATEGY) != Z_OK)
+    if (result == 0)
     {
-        std::cerr << "deflateInit2() failed!" << std::endl;
-        return NrFileCompressor::E_MINIZ_ERROR;
+        if (mz_deflateInit2(&stream, effectiveLevel(level), MZ_DEFLATED, -MZ_DEFAULT_WINDOW_BITS, 9, MZ_DEFAULT_STRATEGY) != MZ_OK)
+        {
+            NRFC_DBG("deflateInit2() failed");
+            result = NrFileCompressor::E_MINIZ_ERROR;
+        }
+        else
+        {
+            streamOpen = true;
+            //init the crc for uncompressed data
+            crc = static_cast<quint32>(mz_crc32(0, nullptr, 0));
+        }
     }
 
-    //init the crc for uncompressed data
-    ulong crc = mz_crc32(0, nullptr, 0);
-
     //reading loop
-    for ( ; ; )
+    while (result == 0)
     {
-        int status;
         if (!stream.avail_in)
         {
           // Input buffer is empty, so read more bytes from input file.
-          uint n = qMin((qint64)BUF_SIZE, infile_remaining);
+          const qint64 n = qMin(BUF_SIZE, infile_remaining);
 
-          if (fin.read((char*)s_inbuf.get(), n) != n)
+          if (n > 0 && fin.read(reinterpret_cast<char *>(s_inbuf.get()), n) != n)
           {
-            std::cerr << "Failed reading from input file!" << std::endl;
-            return NrFileCompressor::E_MINIZ_ERROR;
+            NRFC_DBG("failed reading from input file" << fin.errorString());
+            result = NrFileCompressor::E_FILE_NOT_OPEN;
+            break;
           }
 
           //update the crc
-          crc = mz_crc32(crc, s_inbuf.get(), n);
+          crc = static_cast<quint32>(mz_crc32(crc, s_inbuf.get(), static_cast<size_t>(n)));
 
           stream.next_in = s_inbuf.get();
-          stream.avail_in = n;
+          stream.avail_in = static_cast<unsigned int>(n);
 
           infile_remaining -= n;
-          std::cout << "Input bytes remaining: " << infile_remaining << std::endl;
         }
 
-        status = deflate(&stream, infile_remaining ? Z_NO_FLUSH : Z_FINISH);
+        const int status = mz_deflate(&stream, infile_remaining ? MZ_NO_FLUSH : MZ_FINISH);
 
-        if ((status == Z_STREAM_END) || (!stream.avail_out))
+        if ((status == MZ_STREAM_END) || (!stream.avail_out))
         {
           // Output buffer is full, or compression is done, so write buffer to output file.
-          uint n = BUF_SIZE - stream.avail_out;
-          if (fout.write((char*)s_outbuf.get(), n) != n)
+          const qint64 n = BUF_SIZE - static_cast<qint64>(stream.avail_out);
+          if (fout.write(reinterpret_cast<const char *>(s_outbuf.get()), n) != n)
           {
-            std::cerr << "Failed writing to output file!" << std::endl;
-            return NrFileCompressor::E_MINIZ_ERROR;
+            NRFC_DBG("failed writing to output file" << fout.errorString());
+            result = NrFileCompressor::E_FILE_NOT_WRITEABLE;
+            break;
           }
           stream.next_out = s_outbuf.get();
-          stream.avail_out = BUF_SIZE;
+          stream.avail_out = static_cast<unsigned int>(BUF_SIZE);
         }
 
-        if (status == Z_STREAM_END)
+        if (status == MZ_STREAM_END)
             break;
-        else if (status != Z_OK)
+        else if (status != MZ_OK)
         {
-            std::cerr << "deflate() failed with status: " << status << std::endl;
-            return NrFileCompressor::E_MINIZ_ERROR;
+            NRFC_DBG("deflate() failed with status" << status);
+            result = NrFileCompressor::E_MINIZ_ERROR;
         }
     }
 
-    if (deflateEnd(&stream) != Z_OK)
+    if (streamOpen && mz_deflateEnd(&stream) != MZ_OK && result == 0)
     {
-        std::cerr << "deflateEnd() failed!" << std::endl;
-        return NrFileCompressor::E_MINIZ_ERROR;
+        NRFC_DBG("deflateEnd() failed");
+        result = NrFileCompressor::E_MINIZ_ERROR;
     }
-
-    //This is a fast modulo to power-of-2 numbers
-    quint32 modsize = static_cast<quint32>(finSize & (LONG_MAX - 1));
-    //write the GZIP file footer
-    writeGzipFooter(&fout, static_cast<quint32>(crc), modsize);
 
     fin.close();
-    fout.close();
 
-    return Z_OK;
+    if (result == 0)
+    {
+        //write the GZIP file footer: the size is modulo 2^32 (RFC 1952)
+        result = writeGzipFooter(&fout, crc, static_cast<quint32>(finSize));
+    }
+    if (result == 0)
+    {
+        if (!fout.flush() || fout.error() != QFileDevice::NoError)
+        {
+            result = NrFileCompressor::E_FILE_NOT_WRITEABLE;
+        }
+    }
+    if (result == 0)
+    {
+        fout.close();
+        if (fout.error() != QFileDevice::NoError)
+        {
+            result = NrFileCompressor::E_FILE_NOT_WRITEABLE;
+        }
+    }
+
+    if (result != 0)
+    {
+        discardOutput(&fout);
+    }
+
+    return result;
 }
 
 
 END_NRFILECOMPRESSOR_NAMESPACE
-

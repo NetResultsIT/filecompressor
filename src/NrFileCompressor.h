@@ -39,6 +39,7 @@ public:
         E_FILE_NOT_OPEN         =  -1,
         E_FILE_NOT_WRITEABLE    =  -2,
         E_MINIZ_ERROR           =  -3,
+        E_INVALID_ARGUMENT      =  -4,  //!< the compression level is not -1 or 0..10 (since 2.1.0)
     };
 
 private:
