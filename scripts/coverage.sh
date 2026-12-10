@@ -1,5 +1,5 @@
 #!/bin/bash
-# Code coverage of src/ by the test programs, with clang source-based coverage.
+# Code coverage of the library sources (SRC_DIRS) by the test programs, with clang source-based coverage.
 #
 # usage (from the repository root): scripts/coverage.sh <build dir>
 #
@@ -19,9 +19,13 @@
 
 set -u
 
-# the test programs (qmake projects) and the files left out of the report, besides the tests themselves
+# the test programs (qmake projects), the folders of the sources reported, the files left out of the report besides
+# the tests themselves, and where the programs run: "build" (their build folder) or "source" (the folder of their
+# .pro, for programs that read files there)
 TESTS="tests/tst_nrfilecompressor/tst_nrfilecompressor.pro"
+SRC_DIRS="src"
 IGNORE='/src/miniz\.'
+RUN_IN="build"
 
 BUILD=${1:-}
 [ -n "$BUILD" ] || { echo "usage: $0 <build dir>"; exit 2; }
@@ -80,13 +84,18 @@ BINS=""
 for p in $TESTS; do
     name=$(target_of "$p")
     dir="$BUILD/$name"
-    if [ ! -x "$dir/$name" ]; then
+    bin="$dir/$name"
+    # a project without CONFIG -= app_bundle builds an application bundle on macOS
+    [ -x "$bin" ] || bin="$dir/$name.app/Contents/MacOS/$name"
+    if [ ! -x "$bin" ]; then
         echo "$name NOT BUILT" >> "$BUILD/summary.txt"
         continue
     fi
-    BINS="$BINS $dir/$name"
+    BINS="$BINS $bin"
     rm -f "$BUILD/profiles/$name"-*.profraw
-    (cd "$dir" && LLVM_PROFILE_FILE="$BUILD/profiles/$name-%p.profraw" $TIMEOUT "./$name") \
+    rundir=$dir
+    [ "$RUN_IN" = source ] && rundir="$ROOT/$(dirname "$p")"
+    (cd "$rundir" && LLVM_PROFILE_FILE="$BUILD/profiles/$name-%p.profraw" $TIMEOUT "$bin") \
         > "$BUILD/logs/$name-test.log" 2>&1
     rc=$?
     echo "$name rc=$rc $(grep -E '^Totals:' "$BUILD/logs/$name-test.log" | tail -1)" >> "$BUILD/summary.txt"
@@ -103,7 +112,7 @@ OBJS=""
 for b in "$@"; do OBJS="$OBJS -object $b"; done
 REGEX="(^|/)(moc_|qrc_)|$ROOT/(tests|ut|tester|example)/|/unittest/${IGNORE:+|$IGNORE}"
 # only the sources of the repository (else the report lists the Qt headers too)
-SOURCES=$(find "$ROOT/src" -type f \( -name '*.cpp' -o -name '*.h' -o -name '*.c' \) | grep -v -E "$REGEX" | sort)
+SOURCES=$(cd "$ROOT" && find $SRC_DIRS -type f \( -name '*.cpp' -o -name '*.h' -o -name '*.c' \) | sed "s|^|$ROOT/|" | grep -v -E "$REGEX" | sort)
 # shellcheck disable=SC2086
 $LLVM-cov report "$FIRST" $OBJS -instr-profile="$BUILD/merged.profdata" $SOURCES > "$BUILD/report.txt" || exit 1
 # one file at a time with its "<path>:" header, which llvm-cov show leaves out when it shows a single file
