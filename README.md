@@ -1,4 +1,8 @@
 # filecompressor
+[![Quality Gate Status](https://sonarcloud.io/api/project_badges/measure?project=NetResultsIT_filecompressor&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=NetResultsIT_filecompressor)
+[![Coverage](https://sonarcloud.io/api/project_badges/measure?project=NetResultsIT_filecompressor&metric=coverage)](https://sonarcloud.io/summary/new_code?id=NetResultsIT_filecompressor)
+[![Coverage workflow](https://github.com/NetResultsIT/filecompressor/actions/workflows/coverage.yml/badge.svg)](https://github.com/NetResultsIT/filecompressor/actions/workflows/coverage.yml)
+
 A simple c++ (minimal Qt) wrapper around miniz.c: it compresses one file into a gzip or a zip archive and extracts
 zip archives. Qt 6 (`QT -= gui`); tested with Qt 6.8.6 on macOS and Qt 6.4 on Linux, Qt 5 is not verified.
 
@@ -52,6 +56,11 @@ MIT license: `src/miniz-LICENSE`, the version and where the files come from in `
 ## Tests
 `tests/tst_nrfilecompressor` (Qt Test): `qmake && make && ./tst_nrfilecompressor`. `gzip -t` and `unzip -t` are used
 when the tools exist (macOS, Linux).
+
+`scripts/coverage.sh <build dir>` builds the tests with clang source-based coverage, runs them and writes the
+report of `src/` (miniz left out) into the build folder (needs clang and llvm; on Linux also `libclang-rt-dev`).
+The workflow `.github/workflows/coverage.yml` runs it on every push to master and every pull request and sends
+the result to SonarQube Cloud.
 
 ## License
 MIT, see `LICENSE`.
